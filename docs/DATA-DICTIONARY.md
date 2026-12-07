@@ -33,3 +33,22 @@
 - `segment_ledger`：`segment_id`、`active_count`、`tombstone_count`、`compacted_available_kg`、`checksum`
 - `epoch_ledger`：`action`、`prev_epoch`、`active_epoch`、`healthy_epoch`、`revision`、`config_hash`
 - `revoke_ledger`：`alarm_id`、`fault_code`、`revoked_keys`、`rollback_target_epoch`、`restored_capacity_kg`
+
+## 4. 双温拼载推荐契约（`POST /api/v1/reefer/dual-temp/recommend`）
+
+### 请求 `DualTempPlanQuery`
+
+| 字段名 | 类型 | 约束与说明 |
+| --- | --- | --- |
+| `query_id` | string | 查询编号，缺省自动生成 `dt-001` |
+| `corridor` | string | 必填，城际线路编码；不在当前世代 `corridor_postings` 中视为陌生线路 |
+| `cargos` | array | 两舱货载数组，元素含 `zone_type`（`FREEZER_M18` / `CHILLER_P2`）、`min_capacity_kg`、`keywords`；亦兼容扁平字段 `freezer_min_capacity_kg` / `chiller_min_capacity_kg` |
+| `dispatch_at` | string | ISO-8601 发车时刻，半开时窗 `[start,end)` 必须覆盖该时刻 |
+| `top_k` | integer | 截断条数，仅影响返回条数，不改变前列方案概率 |
+
+### 响应 `DualTempPlanResponse`
+
+- 固定 `mode=DUAL_TEMP_CO_LOAD`，回钉 `epoch_id` 与 `config_hash`。
+- `co_loaded_candidates` / `split_candidates`：同车拼载组与分车组数量；`total_candidates` 为两舱召回池文档数之和。
+- `degrade_reason`：`UNKNOWN_CORRIDOR_NO_RECALL`（陌生线路）、`EMPTY_RECALL_CANDIDATES`（任一舱召回为空）、`NO_VIABLE_DUAL_TEMP_PLAN`（无可行组合）。
+- `plans[]`（`DualTempPlan`）：`plan_type` 为 `CO_LOADED` 或 `SPLIT_TRUCK`；含 `freezer` / `chiller` 两舱的完整打分明细、`base_score`、`handoff_bonus`、`thermal_advantage`、`split_preference_bonus`、`preferred_split`、`final_score` 与全量归一化后的 `softmax_prob`。

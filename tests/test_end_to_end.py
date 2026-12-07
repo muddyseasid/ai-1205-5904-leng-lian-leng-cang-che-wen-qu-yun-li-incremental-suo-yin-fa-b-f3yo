@@ -166,6 +166,76 @@ class TestEndToEndColdTruckIndex(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_dual_temp_recommend_over_http_co_load_split_and_unknown_lane(self) -> None:
+        data_dir = default_project_root() / "sample_data"
+        base = json.loads((data_dir / "reefer_fleet_segments.json").read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server, _ = create_server(
+                host="127.0.0.1",
+                port=0,
+                db_path=Path(tmp) / "http_dual.db",
+                journal_dir=Path(tmp) / "journals",
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base_url = f"http://127.0.0.1:{port}"
+                self._post_json(
+                    f"{base_url}/api/v1/reefer/delta/publish",
+                    {"deltas": base["fleet_records"], "expected_epoch": 0},
+                )
+
+                with urllib.request.urlopen(f"{base_url}/routes", timeout=3) as resp:
+                    routes = json.loads(resp.read().decode("utf-8"))
+                paths = {r["path"] for r in routes["routes"]}
+                self.assertIn("/api/v1/reefer/dual-temp/recommend", paths)
+
+                payload = {
+                    "query_id": "http-dt",
+                    "corridor": "SZ-SH",
+                    "dispatch_at": "2026-12-05T11:00:00+00:00",
+                    "cargos": [
+                        {"zone_type": "FREEZER_M18", "min_capacity_kg": 4000.0, "keywords": ["冻品干线"]},
+                        {"zone_type": "CHILLER_P2", "min_capacity_kg": 2000.0, "keywords": ["生鲜干线"]},
+                    ],
+                    "top_k": 5,
+                }
+                reco = self._post_json(f"{base_url}/api/v1/reefer/dual-temp/recommend", payload)
+                self.assertEqual(reco["mode"], "DUAL_TEMP_CO_LOAD")
+                self.assertFalse(reco["degraded"])
+                self.assertEqual(reco["co_loaded_candidates"], 1)
+                self.assertEqual(reco["plans"][0]["plan_type"], "CO_LOADED")
+                self.assertAlmostEqual(reco["softmax_sum"], 1.0, places=6)
+
+                # Truncation parity over HTTP: leading probabilities must be stable.
+                reco_top1 = self._post_json(
+                    f"{base_url}/api/v1/reefer/dual-temp/recommend",
+                    {**payload, "top_k": 1},
+                )
+                self.assertEqual(
+                    reco_top1["plans"][0]["softmax_prob"],
+                    reco["plans"][0]["softmax_prob"],
+                )
+
+                unknown = self._post_json(
+                    f"{base_url}/api/v1/reefer/dual-temp/recommend",
+                    {**payload, "corridor": "ZZ-XX"},
+                )
+                self.assertTrue(unknown["degraded"])
+                self.assertEqual(unknown["degrade_reason"], "UNKNOWN_CORRIDOR_NO_RECALL")
+                self.assertEqual(unknown["plans"], [])
+
+                batch = self._post_json(
+                    f"{base_url}/api/v1/reefer/dual-temp/recommend",
+                    {"queries": [payload, {**payload, "query_id": "http-dt-2", "top_k": 2}]},
+                )
+                self.assertEqual(batch["batch_size"], 2)
+            finally:
+                server.shutdown()
+                server.server_close()
+
     def test_batch_search_over_http_matches_single_queries(self) -> None:
         data_dir = default_project_root() / "sample_data"
         base = json.loads((data_dir / "reefer_fleet_segments.json").read_text(encoding="utf-8"))

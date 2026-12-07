@@ -32,6 +32,7 @@
 - `POST /api/v1/reefer/delta/publish`：提交 `deltas` 数组与可选 `expected_epoch`，返回发布回执（乐观锁冲突返回 HTTP `409`）。
 - `POST /api/v1/reefer/fault/revoke`：提交压缩机告警与 `expected_epoch`，执行撤单回滚并返回处置单（Fencing 冲突返回 HTTP `409`）。
 - `POST /api/v1/reefer/search`：执行单条或 `queries` 批量多路召回打分检索。
+- `POST /api/v1/reefer/dual-temp/recommend`：同单冷冻（`FREEZER_M18`）+冷藏（`CHILLER_P2`）双温拼载推荐，返回同车拼载（`CO_LOADED`）与分车运输（`SPLIT_TRUCK`）候选方案及 Softmax 概率，支持 `queries` 批量。
 - `GET /api/v1/reefer/generations`：查看当前指针、各世代快照状态、各模块 `config_hash` 及最近对账凭证。
 
 ### CLI 子命令（`src/cold_truck_index/cli.py`）
@@ -40,3 +41,12 @@
 - `python3 -m cold_truck_index.cli degraded`
 - `python3 -m cold_truck_index.cli publish-delta --input <json> [--db <path>] [--expected-epoch N]`
 - `python3 -m cold_truck_index.cli revoke-fault --input <json> [--db <path>] [--expected-epoch N]`
+- `python3 -m cold_truck_index.cli dual-temp --input <json> [--db <path>]`
+
+## 4. 双温拼载推荐不变式（M6 扩展）
+
+1. **同世代倒排召回**：冷冻舱与冷藏舱均经由同一个不可变 `ZoneInvertedSnapshot` 的 `zone_postings ∩ corridor_postings` 召回，响应回钉该快照的 `epoch_id` 与 `config_hash`；`config_hash` 失配抛 `StaleGenerationSyncError`，禁止跨世代拼装。
+2. **陌生线路不推荐**：请求 `corridor` 不存在于当前世代 `corridor_postings` 时直接返回 `degraded=true`、`degrade_reason=UNKNOWN_CORRIDOR_NO_RECALL`，不产出任何方案。
+3. **整组淘汰**：拼载组要求同一 `truck_id` 同时具备两舱记录；任一舱容量不足或半开时窗 `[start,end)` 不覆盖 `dispatch_at`（含 `ts==end` 排除），该组整体淘汰；分车组的任一舱来自召回池外同样无法成组。
+4. **分车优先判定**：方案基础分 = 两舱各自 Z-Score/RRF 融合分之和；同车拼载获得交接减免 `handoff_bonus`。仅当分车组合的温控余量相对最优拼载基线的增益 `thermal_advantage >= split_thermal_threshold` 时，才追加 `split_preference_bonus` 并标记 `preferred_split=true`，否则保留拼载优先并记录 `THERMAL_MARGIN_BELOW_SPLIT_THRESHOLD`。
+5. **截断不改变前列概率**：Softmax 在全量可行方案上归一化后再按 `top_k` 截断；相同输入仅调整 `top_k` 时，前列方案的 `final_score` 与 `softmax_prob` 严格一致（`softmax_sum` 恒为全量概率和）。

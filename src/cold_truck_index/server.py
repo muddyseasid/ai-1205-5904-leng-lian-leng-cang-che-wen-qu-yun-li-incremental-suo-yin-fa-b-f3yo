@@ -23,6 +23,7 @@ from cold_truck_index.core.reefer_wal_engine import (
 )
 from cold_truck_index.gen_pointer_switch import GenPointerSwitchService
 from cold_truck_index.lane_capacity_search import (
+    DualTempPlanQuery,
     LaneCapacitySearchService,
     LaneSearchQuery,
 )
@@ -44,6 +45,7 @@ ROUTE_TABLE = [
     {"method": "POST", "path": "/api/v1/reefer/delta/publish", "summary": "Ingest deltas and atomically switch generation"},
     {"method": "POST", "path": "/api/v1/reefer/fault/revoke", "summary": "Process compressor fault alarm and rollback"},
     {"method": "POST", "path": "/api/v1/reefer/search", "summary": "Single or batch multi-lane reefer capacity search"},
+    {"method": "POST", "path": "/api/v1/reefer/dual-temp/recommend", "summary": "Dual-temperature co-loading vs split-truck plan recommendation"},
     {"method": "GET", "path": "/api/v1/reefer/generations", "summary": "Inspect WAL generation pointer, snapshots, and vouchers"},
 ]
 
@@ -172,6 +174,56 @@ class ReeferRuntimeContainer:
             query = self._parse_query(payload, 1)
             return self.search_service.score_single(query).to_dict()
 
+    def recommend_dual_temp(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Execute single or batch dual-temperature co-loading recommendation."""
+        with self.lock:
+            if "queries" in payload and isinstance(payload["queries"], list):
+                queries = [self._parse_dual_temp_query(item, idx) for idx, item in enumerate(payload["queries"], 1)]
+                responses = self.search_service.recommend_dual_temp_batch(queries)
+                return {
+                    "batch_size": len(responses),
+                    "results": [resp.to_dict() for resp in responses],
+                }
+            query = self._parse_dual_temp_query(payload, 1)
+            return self.search_service.recommend_dual_temp(query).to_dict()
+
+    @staticmethod
+    def _parse_dual_temp_query(item: dict[str, Any], idx: int) -> DualTempPlanQuery:
+        if not item.get("corridor"):
+            raise KeyError("corridor is required for dual-temperature recommendation")
+        cargo_list = item.get("cargos") or item.get("cargo") or []
+        if isinstance(cargo_list, dict):
+            cargo_list = [cargo_list]
+        legs: dict[str, dict[str, Any]] = {}
+        for leg in cargo_list:
+            zone = str(leg["zone_type"]).upper()
+            legs[zone] = leg
+        freezer = legs.get("FREEZER_M18", {})
+        chiller = legs.get("CHILLER_P2", {})
+
+        def _kw(leg: dict[str, Any], fallback_key: str) -> tuple[str, ...]:
+            raw = leg.get("keywords")
+            if raw is None:
+                raw = item.get(fallback_key, [])
+            if isinstance(raw, list):
+                return tuple(str(k) for k in raw)
+            return (str(raw),) if raw else ()
+
+        return DualTempPlanQuery(
+            query_id=str(item.get("query_id") or f"dt-{idx:03d}"),
+            corridor=str(item["corridor"]),
+            freezer_min_capacity_kg=float(
+                freezer.get("min_capacity_kg", item.get("freezer_min_capacity_kg", 0.0))
+            ),
+            chiller_min_capacity_kg=float(
+                chiller.get("min_capacity_kg", item.get("chiller_min_capacity_kg", 0.0))
+            ),
+            dispatch_at=str(item["dispatch_at"]) if item.get("dispatch_at") else None,
+            freezer_keywords=_kw(freezer, "freezer_keywords"),
+            chiller_keywords=_kw(chiller, "chiller_keywords"),
+            top_k=int(item.get("top_k", 10)),
+        )
+
     @staticmethod
     def _parse_query(item: dict[str, Any], idx: int) -> LaneSearchQuery:
         raw_kw = item.get("keywords") or []
@@ -292,6 +344,11 @@ def make_handler_class(container: ReeferRuntimeContainer) -> type[BaseHTTPReques
 
                 if path == "/api/v1/reefer/search":
                     result = container.search_capacity(body)
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+
+                if path == "/api/v1/reefer/dual-temp/recommend":
+                    result = container.recommend_dual_temp(body)
                     self._send_json(HTTPStatus.OK, result)
                     return
 

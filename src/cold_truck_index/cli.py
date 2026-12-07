@@ -66,12 +66,34 @@ def run_demo() -> dict[str, Any]:
             }
         )
 
+        dual_temp_reco = container.recommend_dual_temp(
+            {
+                "query_id": "demo-dual-temp",
+                "corridor": "SZ-SH",
+                "dispatch_at": "2026-12-05T11:00:00+00:00",
+                "cargos": [
+                    {
+                        "zone_type": "FREEZER_M18",
+                        "min_capacity_kg": 4000.0,
+                        "keywords": ["冻品干线"],
+                    },
+                    {
+                        "zone_type": "CHILLER_P2",
+                        "min_capacity_kg": 2000.0,
+                        "keywords": ["生鲜干线"],
+                    },
+                ],
+                "top_k": 5,
+            }
+        )
+
         status = container.status_snapshot()
         return {
             "mode": "demo",
             "epoch1_publish": ep1["receipt"],
             "epoch2_publish": ep2["receipt"],
             "search_before_fault": search_before_fault,
+            "dual_temp_recommendation": dual_temp_reco,
             "fault_revoke_order": fault_order,
             "search_after_fault": search_after_fault,
             "module_hashes": status["module_hashes"],
@@ -144,6 +166,13 @@ def run_revoke_fault(input_path: str, db_path: str | None, expected_epoch: int |
     return container.revoke_fault(alarm_payload=alarm, expected_epoch=expected_epoch)
 
 
+def run_dual_temp(input_path: str, db_path: str | None) -> dict[str, Any]:
+    """CLI handler for dual-temp subcommand: recommend co-loaded vs split plans."""
+    payload = _load_json(input_path)
+    container = ReeferRuntimeContainer(db_path=db_path)
+    return container.recommend_dual_temp(payload)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint supporting demo, degraded, publish-delta, and revoke-fault."""
     parser = argparse.ArgumentParser(
@@ -165,6 +194,10 @@ def main(argv: list[str] | None = None) -> int:
     rev_p.add_argument("--db", default=None, help="SQLite WAL database path")
     rev_p.add_argument("--expected-epoch", type=int, default=None, help="Fencing expected epoch")
 
+    dt_p = sub.add_parser("dual-temp", help="Recommend dual-temperature co-loaded vs split plans")
+    dt_p.add_argument("--input", required=True, help="Path to dual-temperature query JSON file")
+    dt_p.add_argument("--db", default=None, help="SQLite WAL database path")
+
     args = parser.parse_args(argv)
     if args.command == "demo":
         output = run_demo()
@@ -174,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
         output = run_publish_delta(args.input, args.db, args.expected_epoch)
     elif args.command == "revoke-fault":
         output = run_revoke_fault(args.input, args.db, args.expected_epoch)
+    elif args.command == "dual-temp":
+        output = run_dual_temp(args.input, args.db)
     else:
         parser.error(f"Unknown command: {args.command}")
         return 2

@@ -32,6 +32,11 @@
       "capacity_proximity": 0.25
     },
     "softmax_temperature": 1.0,
-    "top_k_default": 10
+    "top_k_default": 10,
+    "dual_temp_co_load": {
+      "handoff_bonus": 0.35,
+      "split_thermal_threshold": 8.0,
+      "split_preference_bonus": 0.45
+    }
   }
 }

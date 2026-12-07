@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from statistics import mean
 from typing import Sequence
@@ -13,12 +14,32 @@ from cold_truck_index.thermal_zone_indexer.contracts import (
     IndexedReeferDoc,
     ZoneInvertedSnapshot,
 )
+from cold_truck_index.thermal_zone_indexer.zone_inverted import intersect_postings
 
-from .contracts import LaneCandidateHit, LaneSearchQuery, LaneSearchResponse
+from .contracts import (
+    CompartmentScore,
+    DualTempCargo,
+    LaneCandidateHit,
+    LaneSearchQuery,
+    LaneSearchResponse,
+)
 
 
 ASCII_Q_RE = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", re.IGNORECASE)
-CJK_Q_RE = re.compile(r"[\u4e00-\u9fff]+")
+CJK_Q_RE = re.compile(r"[一-鿿]+")
+
+
+@dataclass(frozen=True)
+class _ScoredCandidate:
+    """Internal container pairing an indexed doc with its fully decomposed scores."""
+
+    doc: IndexedReeferDoc
+    bm25_raw: float
+    thermal_raw: float
+    proximity_raw: float
+    zscore_fusion: float
+    rrf_fusion: float
+    final_score: float
 
 
 def tokenize_query_terms(keywords: Sequence[str], corridor: str | None) -> tuple[str, ...]:
@@ -138,6 +159,135 @@ def _capacity_proximity_score(doc: IndexedReeferDoc, min_capacity_kg: float) -> 
     return 0.6 * fit + 0.4 * dist_score
 
 
+def _score_filtered_candidates(
+    filtered: Sequence[IndexedReeferDoc],
+    query_terms: tuple[str, ...],
+    min_capacity_kg: float,
+    snapshot: ZoneInvertedSnapshot,
+    zone_specs: dict[str, ThermalZoneSpec],
+    lane_weights: dict[str, float],
+    rrf_k: int = 60,
+) -> list[_ScoredCandidate]:
+    """Run the full multi-lane fusion pipeline over an already-filtered candidate set."""
+    doc_keys = [d.doc_key for d in filtered]
+    bm25_raws = [_bm25_score(d, query_terms, snapshot) for d in filtered]
+    thermal_raws = [_thermal_margin_score(d, zone_specs) for d in filtered]
+    prox_raws = [_capacity_proximity_score(d, min_capacity_kg) for d in filtered]
+
+    z_bm25 = zscore_normalize(bm25_raws)
+    z_thermal = zscore_normalize(thermal_raws)
+    z_prox = zscore_normalize(prox_raws)
+
+    r_bm25 = rrf_scores(bm25_raws, doc_keys, rrf_k=rrf_k)
+    r_thermal = rrf_scores(thermal_raws, doc_keys, rrf_k=rrf_k)
+    r_prox = rrf_scores(prox_raws, doc_keys, rrf_k=rrf_k)
+
+    w_bm25 = float(lane_weights.get("bm25_corridor", 0.42))
+    w_thermal = float(lane_weights.get("thermal_margin", 0.33))
+    w_prox = float(lane_weights.get("capacity_proximity", 0.25))
+
+    scored: list[_ScoredCandidate] = []
+    for idx, doc in enumerate(filtered):
+        z_fusion = w_bm25 * z_bm25[idx] + w_thermal * z_thermal[idx] + w_prox * z_prox[idx]
+        r_fusion = w_bm25 * r_bm25[idx] + w_thermal * r_thermal[idx] + w_prox * r_prox[idx]
+        # Scale RRF into comparable range with Z-Score fusion
+        final_score = 0.65 * z_fusion + 0.35 * (r_fusion * rrf_k)
+        scored.append(
+            _ScoredCandidate(
+                doc=doc,
+                bm25_raw=bm25_raws[idx],
+                thermal_raw=thermal_raws[idx],
+                proximity_raw=prox_raws[idx],
+                zscore_fusion=z_fusion,
+                rrf_fusion=r_fusion,
+                final_score=final_score,
+            )
+        )
+    return scored
+
+
+def recall_compartment_candidates(
+    snapshot: ZoneInvertedSnapshot,
+    corridor: str,
+    zone_type: str,
+    min_capacity_kg: float,
+    dispatch_ts: float | None,
+) -> list[IndexedReeferDoc]:
+    """Recall one compartment's candidates via same-generation inverted postings.
+
+    Zone and corridor postings are intersected inside the immutable snapshot, so
+    every hit is guaranteed to belong to the caller's generation. A corridor that
+    has no posting at all returns an empty list (caller treats it as an unknown
+    lane and must not recommend any capacity). The half-open dispatch window is
+    applied afterwards: a compartment whose window does not cover the full
+    dispatch instant is excluded from its compartment pool.
+    """
+    corridor_norm = corridor.upper()
+    zone_norm = zone_type.upper()
+    # Unknown-lane guard: corridor absent from the generation's corridor postings.
+    if corridor_norm not in snapshot.corridor_postings:
+        return []
+    recalled = intersect_postings(
+        snapshot,
+        zone_type=zone_norm,
+        corridor=corridor_norm,
+        min_capacity_kg=min_capacity_kg,
+    )
+    if dispatch_ts is None:
+        return recalled
+    return [doc for doc in recalled if doc.record.window.contains_ts(dispatch_ts)]
+
+
+def score_compartment_pool(
+    snapshot: ZoneInvertedSnapshot,
+    corridor: str,
+    cargo: DualTempCargo,
+    dispatch_ts: float | None,
+    zone_specs: dict[str, ThermalZoneSpec],
+    lane_weights: dict[str, float],
+    rrf_k: int = 60,
+) -> list[CompartmentScore]:
+    """Recall via inverted postings and score one thermal compartment's pool."""
+    filtered = recall_compartment_candidates(
+        snapshot=snapshot,
+        corridor=corridor,
+        zone_type=cargo.zone_type,
+        min_capacity_kg=cargo.min_capacity_kg,
+        dispatch_ts=dispatch_ts,
+    )
+    if not filtered:
+        return []
+    query_terms = tokenize_query_terms(cargo.keywords, corridor)
+    scored = _score_filtered_candidates(
+        filtered=filtered,
+        query_terms=query_terms,
+        min_capacity_kg=cargo.min_capacity_kg,
+        snapshot=snapshot,
+        zone_specs=zone_specs,
+        lane_weights=lane_weights,
+        rrf_k=rrf_k,
+    )
+    scored.sort(key=lambda item: (-item.final_score, item.doc.doc_key))
+    return [
+        CompartmentScore(
+            zone_type=item.doc.record.zone_type,
+            truck_id=item.doc.record.truck_id,
+            plate_no=item.doc.record.plate_no,
+            doc_key=item.doc.doc_key,
+            available_kg=item.doc.record.available_kg,
+            temp_c=item.doc.record.temp_c,
+            compressor_bar=item.doc.record.compressor_bar,
+            bm25_raw=item.bm25_raw,
+            thermal_raw=item.thermal_raw,
+            proximity_raw=item.proximity_raw,
+            zscore_fusion=item.zscore_fusion,
+            rrf_fusion=item.rrf_fusion,
+            final_score=item.final_score,
+        )
+        for item in scored
+    ]
+
+
 def rank_candidates_stateless(
     query: LaneSearchQuery,
     snapshot: ZoneInvertedSnapshot,
@@ -177,33 +327,17 @@ def rank_candidates_stateless(
         )
 
     query_terms = tokenize_query_terms(query.keywords, query.corridor)
-    doc_keys = [d.doc_key for d in filtered]
-    bm25_raws = [_bm25_score(d, query_terms, snapshot) for d in filtered]
-    thermal_raws = [_thermal_margin_score(d, zone_specs) for d in filtered]
-    prox_raws = [_capacity_proximity_score(d, query.min_capacity_kg) for d in filtered]
-
-    z_bm25 = zscore_normalize(bm25_raws)
-    z_thermal = zscore_normalize(thermal_raws)
-    z_prox = zscore_normalize(prox_raws)
-
-    r_bm25 = rrf_scores(bm25_raws, doc_keys, rrf_k=rrf_k)
-    r_thermal = rrf_scores(thermal_raws, doc_keys, rrf_k=rrf_k)
-    r_prox = rrf_scores(prox_raws, doc_keys, rrf_k=rrf_k)
-
-    w_bm25 = float(lane_weights.get("bm25_corridor", 0.42))
-    w_thermal = float(lane_weights.get("thermal_margin", 0.33))
-    w_prox = float(lane_weights.get("capacity_proximity", 0.25))
-
-    z_fusions = [
-        w_bm25 * zb + w_thermal * zt + w_prox * zp
-        for zb, zt, zp in zip(z_bm25, z_thermal, z_prox)
-    ]
-    rrf_fusions = [
-        w_bm25 * rb + w_thermal * rt + w_prox * rp
-        for rb, rt, rp in zip(r_bm25, r_thermal, r_prox)
-    ]
-    # Scale RRF into comparable range with Z-Score fusion
-    final_scores = [0.65 * zf + 0.35 * (rf * rrf_k) for zf, rf in zip(z_fusions, rrf_fusions)]
+    scored = _score_filtered_candidates(
+        filtered=filtered,
+        query_terms=query_terms,
+        min_capacity_kg=query.min_capacity_kg,
+        snapshot=snapshot,
+        zone_specs=zone_specs,
+        lane_weights=lane_weights,
+        rrf_k=rrf_k,
+    )
+    scored_by_doc = {item.doc.doc_key: item for item in scored}
+    final_scores = [item.final_score for item in scored]
 
     order = sorted(
         range(len(filtered)),
@@ -215,7 +349,9 @@ def rank_candidates_stateless(
 
     hits: list[LaneCandidateHit] = []
     for rank_idx, (cand_idx, prob) in enumerate(zip(order, probs), start=1):
-        rec = filtered[cand_idx].record
+        doc = filtered[cand_idx]
+        rec = doc.record
+        item = scored_by_doc[doc.doc_key]
         hits.append(
             LaneCandidateHit(
                 rank=rank_idx,
@@ -226,12 +362,12 @@ def rank_candidates_stateless(
                 available_kg=rec.available_kg,
                 temp_c=rec.temp_c,
                 compressor_bar=rec.compressor_bar,
-                bm25_raw=bm25_raws[cand_idx],
-                thermal_raw=thermal_raws[cand_idx],
-                proximity_raw=prox_raws[cand_idx],
-                zscore_fusion=z_fusions[cand_idx],
-                rrf_fusion=rrf_fusions[cand_idx],
-                final_score=final_scores[cand_idx],
+                bm25_raw=item.bm25_raw,
+                thermal_raw=item.thermal_raw,
+                proximity_raw=item.proximity_raw,
+                zscore_fusion=item.zscore_fusion,
+                rrf_fusion=item.rrf_fusion,
+                final_score=item.final_score,
                 softmax_prob=prob,
             )
         )

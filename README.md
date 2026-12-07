@@ -16,7 +16,7 @@
 - `src/cold_truck_index/reefer_segment_pack/`：不可变倒排段压缩、Tombstone 防复活与区间重叠检查
 - `src/cold_truck_index/gen_pointer_switch/`：SQLite WAL `BEGIN IMMEDIATE` 世代指针切换与 `config_hash` 广播
 - `src/cold_truck_index/compressor_revoke_ops/`：压缩机故障告警评估、Fencing 防旧提交与回滚处置
-- `src/cold_truck_index/lane_capacity_search/`：多路召回 Z-Score/RRF 融合、稳定 Softmax、空召回降级与批单一致打分
+- `src/cold_truck_index/lane_capacity_search/`：多路召回 Z-Score/RRF 融合、稳定 Softmax、空召回降级、批单一致打分与双温拼载（同车/分车）推荐
 - `src/cold_truck_index/reefer_reconcile_log/`：四账对账凭证核验与原子 JSON 快照记录
 
 ## 快速验证
@@ -30,6 +30,9 @@ PYTHONPATH=src python3 -m cold_truck_index.cli demo
 
 # 运行异常退化与脏数据校验流
 PYTHONPATH=src python3 -m cold_truck_index.cli degraded
+
+# 双温拼载推荐（同车 CO_LOADED vs 分车 SPLIT_TRUCK）
+PYTHONPATH=src python3 -m cold_truck_index.cli dual-temp --input <dual_temp_query.json>
 
 # 启动 HTTP API 服务
 PYTHONPATH=src python3 -m cold_truck_index.server --host 0.0.0.0 --port 18704

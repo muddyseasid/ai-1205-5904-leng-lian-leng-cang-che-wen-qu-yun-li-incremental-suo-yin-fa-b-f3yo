@@ -14,6 +14,8 @@ from cold_truck_index.thermal_zone_indexer.service import (
 
 from .capacity_matcher import rank_candidates_stateless
 from .contracts import LaneSearchQuery, LaneSearchResponse
+from .dual_temp_matcher import recommend_dual_temp_plans
+from .contracts import DualTempPlanQuery, DualTempPlanResponse
 
 
 class LaneCapacitySearchService:
@@ -31,6 +33,10 @@ class LaneCapacitySearchService:
         self.temperature = float(ranking_cfg.get("softmax_temperature", 1.0))
         self.lane_weights: dict[str, float] = dict(ranking_cfg.get("lane_weights", {}))
         self.zone_specs = zone_specs if zone_specs is not None else self._load_zones(cfg)
+        dual_cfg = ranking_cfg.get("dual_temp_co_load", {})
+        self.handoff_bonus = float(dual_cfg.get("handoff_bonus", 0.35))
+        self.split_thermal_threshold = float(dual_cfg.get("split_thermal_threshold", 8.0))
+        self.split_preference_bonus = float(dual_cfg.get("split_preference_bonus", 0.45))
         self._active_epoch: int = 0
         self._active_config_hash: str = "genesis"
 
@@ -63,12 +69,9 @@ class LaneCapacitySearchService:
             "config_hash": config_hash,
         }
 
-    def score_single(
-        self,
-        query: LaneSearchQuery,
-        snapshot: ZoneInvertedSnapshot | None = None,
-    ) -> LaneSearchResponse:
-        """Rank capacity candidates for a single query (parity baseline for )."""
+    def _resolve_snapshot(
+        self, snapshot: ZoneInvertedSnapshot | None
+    ) -> ZoneInvertedSnapshot:
         target_snap = snapshot if snapshot is not None else self._index_service.active_snapshot
         if (
             self._active_config_hash != "genesis"
@@ -78,6 +81,15 @@ class LaneCapacitySearchService:
                 f"Search snapshot hash={target_snap.config_hash} "
                 f"!= synced hash={self._active_config_hash}"
             )
+        return target_snap
+
+    def score_single(
+        self,
+        query: LaneSearchQuery,
+        snapshot: ZoneInvertedSnapshot | None = None,
+    ) -> LaneSearchResponse:
+        """Rank capacity candidates for a single query (parity baseline for )."""
+        target_snap = self._resolve_snapshot(snapshot)
         return rank_candidates_stateless(
             query=query,
             snapshot=target_snap,
@@ -93,5 +105,33 @@ class LaneCapacitySearchService:
         snapshot: ZoneInvertedSnapshot | None = None,
     ) -> list[LaneSearchResponse]:
         """Rank a batch of queries identically to sequential score_single calls."""
-        target_snap = snapshot if snapshot is not None else self._index_service.active_snapshot
+        target_snap = self._resolve_snapshot(snapshot)
         return [self.score_single(q, snapshot=target_snap) for q in queries]
+
+    def recommend_dual_temp(
+        self,
+        query: DualTempPlanQuery,
+        snapshot: ZoneInvertedSnapshot | None = None,
+    ) -> DualTempPlanResponse:
+        """Recommend co-loaded vs split-truck plans for one dual-temperature order."""
+        target_snap = self._resolve_snapshot(snapshot)
+        return recommend_dual_temp_plans(
+            query=query,
+            snapshot=target_snap,
+            zone_specs=self.zone_specs,
+            lane_weights=self.lane_weights,
+            rrf_k=self.rrf_k,
+            temperature=self.temperature,
+            handoff_bonus=self.handoff_bonus,
+            split_thermal_threshold=self.split_thermal_threshold,
+            split_preference_bonus=self.split_preference_bonus,
+        )
+
+    def recommend_dual_temp_batch(
+        self,
+        queries: Sequence[DualTempPlanQuery],
+        snapshot: ZoneInvertedSnapshot | None = None,
+    ) -> list[DualTempPlanResponse]:
+        """Rank dual-temperature orders identically to sequential single calls."""
+        target_snap = self._resolve_snapshot(snapshot)
+        return [self.recommend_dual_temp(q, snapshot=target_snap) for q in queries]
